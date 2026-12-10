@@ -757,6 +757,10 @@ unsafe fn draw(tex: *mut gs_texture_t, width: u32, height: u32, size: (u32, u32)
         if obs::gs_texture_acquire_sync(tex, 0, 0) != 0 {
             return false;
         }
+        let space = obs::gs_get_color_space();
+        let linear = space != obs::GS_CS_SRGB;
+        let previous = obs::gs_framebuffer_srgb_enabled();
+        obs::gs_enable_framebuffer_srgb(false);
         let stretched = size != (width, height);
         if stretched {
             obs::gs_matrix_push();
@@ -765,12 +769,14 @@ unsafe fn draw(tex: *mut gs_texture_t, width: u32, height: u32, size: (u32, u32)
         let effect = obs::obs_get_base_effect(obs::OBS_EFFECT_OPAQUE);
         let image = obs::gs_effect_get_param_by_name(effect, c"image".as_ptr());
         obs::gs_effect_set_texture(image, tex);
-        while obs::gs_effect_loop(effect, c"Draw".as_ptr()) {
+        let technique = if linear { c"DrawSrgbDecompress".as_ptr() } else { c"Draw".as_ptr() };
+        while obs::gs_effect_loop(effect, technique) {
             obs::gs_draw_sprite_subregion(tex, 0, 0, 0, width, height);
         }
         if stretched {
             obs::gs_matrix_pop();
         }
+        obs::gs_enable_framebuffer_srgb(previous);
         obs::gs_texture_release_sync(tex, 0);
     }
     true
