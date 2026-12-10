@@ -30,6 +30,8 @@ pub const fn semantic_version(major: u32, minor: u32, patch: u32) -> u32 {
 pub const OBS_SOURCE_TYPE_FILTER: c_int = 1;
 pub const OBS_SOURCE_VIDEO: u32 = 1 << 0;
 
+pub const GS_CS_SRGB: c_int = 0;
+
 pub const OBS_COMBO_TYPE_LIST: c_int = 2;
 pub const OBS_COMBO_TYPE_RADIO: c_int = 3;
 pub const OBS_COMBO_FORMAT_INT: c_int = 1;
@@ -236,6 +238,9 @@ unsafe extern "C" {
     pub fn gs_effect_get_param_by_name(effect: *const gs_effect_t, name: *const c_char) -> *mut gs_eparam_t;
     pub fn gs_effect_set_texture(param: *mut gs_eparam_t, val: *mut gs_texture_t);
     pub fn gs_effect_loop(effect: *mut gs_effect_t, name: *const c_char) -> bool;
+    pub fn gs_get_color_space() -> c_int;
+    pub fn gs_enable_framebuffer_srgb(enable: bool);
+    pub fn gs_framebuffer_srgb_enabled() -> bool;
     pub fn gs_draw_sprite_subregion(tex: *mut gs_texture_t, flip: u32, x: u32, y: u32, cx: u32, cy: u32);
     pub fn gs_matrix_push();
     pub fn gs_matrix_pop();
