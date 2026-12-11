@@ -27,7 +27,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Mutex;
 
 use capture::BlendShape;
-use capture::win::feed::{Feed, Frame, Options, Target};
+use capture::win::feed::{Feed, Frame, Options, Status, Target};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::Interface;
@@ -41,10 +41,14 @@ pub const ID: &CStr = c"hasteclip_frame_blending";
 const MAX_BLEND: f64 = 2000.0;
 /// The most pictures a frame, as in HasteClip's Settings.
 const MAX_LOOKS: u32 = 16;
-/// What it captures at to start with: four times OBS's 60 fps.
-const DEFAULT_BLEND_FPS: i64 = 240;
+/// The blend rate that asks for the game's own frame rate, picked each look.
+const AUTO_BLEND_FPS: i64 = 0;
+/// What it captures at to start with.
+const DEFAULT_BLEND_FPS: i64 = AUTO_BLEND_FPS;
 /// How often it looks again at what its source captures.
 const LOOK_EVERY: f32 = 0.5;
+/// Whole looks of the same size a frame before Automatic takes them.
+const AUTO_SETTLE: u32 = 2;
 /// How long after a capture failed it tries again (seconds).
 const RETRY_AFTER: f64 = 3.0;
 /// How often the blending's numbers go to OBS's log, with
@@ -52,7 +56,7 @@ const RETRY_AFTER: f64 = 3.0;
 const LOG_EVERY: f64 = 5.0;
 
 pub const BLEND_TIP: &CStr = c"How the pictures in each frame are weighed. Even: all the same, so a frame shows just its own moment, and a moving thing's trail ends sharply where the next frame's starts. Soft: the middle of the frame's moment counts most, fading out into the frames either side, so one frame hands over smoothly to the next, a little blurrier.";
-const RATE_TIP: &CStr = c"Captures this many pictures a second and blends them into each of OBS's frames, for smooth motion like motion blur. Only whole multiples of OBS's frame rate, so every frame gets as many. When OBS's frame rate changes, it keeps capturing at about the same rate.";
+const RATE_TIP: &CStr = c"Automatic picks the multiple from the game's own frame rate, so a game that draws faster than OBS's frame rate gets about one look a picture, and one that draws slower isn't captured faster than it draws. The fixed choices capture this many pictures a second and blend them into each of OBS's frames, for smooth motion like motion blur. Only whole multiples of OBS's frame rate, so every frame gets as many. When OBS's frame rate changes, it keeps capturing at about the same rate.";
 
 /// Who it's from, the last line of its settings, "HasteClip" a link to the
 /// plugin's page on HasteClip's site (OBS opens a link in an info text when
@@ -94,6 +98,15 @@ pub fn register() {
     unsafe { obs::obs_register_source_s(&info, std::mem::size_of::<obs::obs_source_info>()) };
 }
 
+/// The most pictures a frame can have at OBS's `fps`, within [`MAX_LOOKS`]
+/// and [`MAX_BLEND`].
+fn most_looks(fps: f64) -> u32 {
+    if fps <= 0.0 {
+        return 0;
+    }
+    ((MAX_BLEND / fps).floor() as u32).min(MAX_LOOKS)
+}
+
 /// Pictures a frame for a blend rate of `blend_fps` at OBS's `fps`: the
 /// nearest whole multiple of OBS's frame rate, at least two, within
 /// [`MAX_LOOKS`] and [`MAX_BLEND`]. One (no blending) when even two would be
@@ -102,11 +115,33 @@ pub fn looks_for(blend_fps: f64, fps: f64) -> u32 {
     if fps <= 0.0 {
         return 1;
     }
-    let most = ((MAX_BLEND / fps).floor() as u32).min(MAX_LOOKS);
+    let most = most_looks(fps);
     if most < 2 {
         return 1;
     }
     ((blend_fps / fps).round() as u32).clamp(2, most)
+}
+
+/// Pictures a frame Automatic takes at OBS's `fps`: the fewest whole multiples
+/// of OBS's frame rate that still give the game at least one look a picture,
+/// from `pictures` new pictures a second and the `current` pictures a frame,
+/// within [`MAX_LOOKS`] and [`MAX_BLEND`]. Nothing new seen (a still, or no
+/// count yet) keeps the current rate: the caller starts at [`most_looks`] so
+/// this finds a rate its game can keep up with.
+pub fn auto_looks(fps: f64, current: u32, pictures: u32) -> u32 {
+    let most = most_looks(fps);
+    if most < 2 {
+        return 1;
+    }
+    let current = current.clamp(1, most);
+    if pictures == 0 {
+        return current;
+    }
+    let capture = current as f64 * fps;
+    if pictures as f64 + 0.5 >= capture {
+        return current;
+    }
+    ((pictures as f64 / fps).ceil() as u32).clamp(2, most)
 }
 
 /// The blend rates offered at OBS's `fps`, with their pictures a frame.
@@ -327,6 +362,11 @@ struct State {
     /// The blend rate set (whole pictures a second), and Soft (else Even).
     blend_fps: i64,
     soft: bool,
+    /// Automatic's last wanted pictures a frame and how often it has wanted
+    /// them, and whether to look again from its fastest.
+    auto_want: u32,
+    auto_hits: u32,
+    auto_probe: bool,
     /// OBS's graphics card (none: OBS doesn't draw with Direct3D 11).
     adapter: Option<u64>,
     running: Option<Running>,
@@ -421,6 +461,9 @@ unsafe extern "C" fn create(settings: *mut obs_data_t, source: *mut obs_source_t
         let state = State {
             blend_fps: DEFAULT_BLEND_FPS,
             soft: false,
+            auto_want: 0,
+            auto_hits: 0,
+            auto_probe: false,
             adapter,
             running: None,
             textures: HashMap::new(),
@@ -461,7 +504,10 @@ unsafe extern "C" fn update(data: *mut c_void, settings: *mut obs_data_t) {
         let blend_fps = unsafe { obs::obs_data_get_int(settings, c"blend_fps".as_ptr()) };
         let soft = unsafe { obs::obs_data_get_int(settings, c"blend_shape".as_ptr()) } == 1;
         let mut s = f.lock();
-        (s.blend_fps, s.soft) = (blend_fps.max(1), soft);
+        let auto = blend_fps <= AUTO_BLEND_FPS;
+        s.auto_probe |= auto && s.blend_fps > AUTO_BLEND_FPS;
+        (s.blend_fps, s.soft) = (if auto { AUTO_BLEND_FPS } else { blend_fps }, soft);
+        (s.auto_want, s.auto_hits) = (0, 0);
         // Taken up at once.
         s.look_in = 0.0;
     })
@@ -476,6 +522,7 @@ unsafe extern "C" fn get_properties(data: *mut c_void) -> *mut obs_properties_t 
             let props = obs::obs_properties_create();
             let list = obs::obs_properties_add_list(props, c"blend_fps".as_ptr(), c"Frame blending".as_ptr(), obs::OBS_COMBO_TYPE_LIST, obs::OBS_COMBO_FORMAT_INT);
             obs::obs_property_set_long_description(list, RATE_TIP.as_ptr());
+            obs::obs_property_list_add_int(list, c"Automatic".as_ptr(), AUTO_BLEND_FPS);
             for (value, looks) in rates(fps) {
                 let label = CString::new(format!("From {} fps (×{looks})", rate_text(looks, fps))).unwrap_or_default();
                 obs::obs_property_list_add_int(list, label.as_ptr(), value);
@@ -502,6 +549,9 @@ struct Seen {
     blend_fps: i64,
     adapter: Option<u64>,
     known: Known,
+    /// The running feed's pictures a frame, and what it last counted.
+    running_looks: Option<u32>,
+    status: Option<Status>,
 }
 
 /// What it found, looked at without the lock.
@@ -519,6 +569,11 @@ struct Plan {
     /// A window newly found for the source.
     found: Known,
     now: f64,
+    /// Automatic: the pictures a frame looked at, the fastest to start at,
+    /// and the game's pictures a second last seen (none: not counted yet).
+    auto: bool,
+    auto_start: u32,
+    game: Option<u32>,
 }
 
 unsafe extern "C" fn video_tick(data: *mut c_void, seconds: f32) {
@@ -531,7 +586,11 @@ unsafe extern "C" fn video_tick(data: *mut c_void, seconds: f32) {
                 return;
             }
             s.look_in = LOOK_EVERY;
-            Seen { blend_fps: s.blend_fps, adapter: s.adapter, known: s.known.clone() }
+            let (running_looks, status) = match &s.running {
+                Some(r) => (Some(r.looks), Some(r.feed.status())),
+                None => (None, None),
+            };
+            Seen { blend_fps: s.blend_fps, adapter: s.adapter, known: s.known.clone(), running_looks, status }
         };
         let Some(plan) = look(f, &seen) else { return };
         let snapped = plan.snapped;
@@ -562,8 +621,21 @@ fn look(f: &Filter, seen: &Seen) -> Option<Plan> {
     let fps = num as f64 / den as f64;
     // OBS's frame interval, as OBS works it out.
     let period_ns = 1_000_000_000u64 * den as u64 / num as u64;
-    let looks = looks_for(seen.blend_fps as f64, fps);
-    let snapped = (looks > 1 && rate(looks, fps) != seen.blend_fps).then(|| rate(looks, fps));
+    let auto = seen.blend_fps <= AUTO_BLEND_FPS;
+    let auto_start = most_looks(fps).max(1);
+    let (looks, snapped, game) = if auto {
+        match &seen.status {
+            Some(st) if st.frames > 0 => {
+                let current = seen.running_looks.unwrap_or(auto_start).max(1);
+                (auto_looks(fps, current, st.pictures), None, Some(st.pictures))
+            }
+            _ => (auto_start, None, None),
+        }
+    } else {
+        let looks = looks_for(seen.blend_fps as f64, fps);
+        let snapped = (looks > 1 && rate(looks, fps) != seen.blend_fps).then(|| rate(looks, fps));
+        (looks, snapped, None)
+    };
     let parent = unsafe { obs::obs_filter_get_parent(f.me) };
     let mut found = None;
     let wants = if parent.is_null() {
@@ -582,7 +654,7 @@ fn look(f: &Filter, seen: &Seen) -> Option<Plan> {
         unsafe { wants(parent, &seen.known, &mut found) }
     };
     let blend = source_size(parent).map(|source| blend_size(source, &canvas_sizes()));
-    Some(Plan { fps, period_ns, looks, snapped, wants, size: blend.map(|b| b.0), scale: blend.map_or(1.0, |b| b.1), found, now: host_now() })
+    Some(Plan { fps, period_ns, looks, snapped, wants, size: blend.map(|b| b.0), scale: blend.map_or(1.0, |b| b.1), found, now: host_now(), auto, auto_start, game })
 }
 
 /// The filter's source's size (none before it has a picture).
@@ -598,10 +670,31 @@ fn source_size(parent: *mut obs_source_t) -> Option<(u32, u32)> {
 /// it's doing. Under the lock: quick, and calls nothing that waits (what's
 /// let go of goes into `letting`).
 fn follow(s: &mut State, plan: Plan, letting: &mut Letting) {
-    let Plan { fps, period_ns, looks, snapped, wants, size, scale, found, now } = plan;
+    let Plan { fps, period_ns, mut looks, snapped, wants, size, scale, found, now, auto, auto_start, game } = plan;
     if let Some(rate) = snapped {
         s.blend_fps = rate;
     }
+    if auto {
+        if s.auto_probe {
+            s.auto_probe = false;
+            retire(s, letting);
+        }
+        if let Some(current) = s.running.as_ref().map(|r| r.looks) {
+            if current == looks {
+                (s.auto_want, s.auto_hits) = (0, 0);
+            } else if s.auto_want == looks {
+                s.auto_hits += 1;
+            } else {
+                (s.auto_want, s.auto_hits) = (looks, 1);
+            }
+            if s.auto_hits >= AUTO_SETTLE {
+                s.auto_hits = 0;
+            } else {
+                looks = current;
+            }
+        }
+    }
+    let start_looks = if auto { auto_start } else { looks };
     if found.is_some() {
         s.known = found;
     }
@@ -632,9 +725,9 @@ fn follow(s: &mut State, plan: Plan, letting: &mut Letting) {
             } else if now >= s.retry_at {
                 retire(s, letting);
                 let shape = if s.soft { BlendShape::Soft } else { BlendShape::Even };
-                let options = Options { t0: now, period_ns, looks, shape, cursor, adapter: s.adapter, size };
-                obs::log(obs::LOG_INFO, &format!("blending {target:?} at {size:?} ({:.0}% of its size): {looks} pictures a frame at {} fps", scale * 100.0, rate_text(1, fps)));
-                s.running = Some(Running { feed: Feed::start(target, options), target, period_ns, cursor, looks, soft: s.soft, size, scale });
+                let options = Options { t0: now, period_ns, looks: start_looks, shape, cursor, adapter: s.adapter, size };
+                obs::log(obs::LOG_INFO, &format!("blending {target:?} at {size:?} ({:.0}% of its size): {start_looks} pictures a frame at {} fps", scale * 100.0, rate_text(1, fps)));
+                s.running = Some(Running { feed: Feed::start(target, options), target, period_ns, cursor, looks: start_looks, soft: s.soft, size, scale });
             }
         }
         Wants::Waiting(why) => {
@@ -651,10 +744,23 @@ fn follow(s: &mut State, plan: Plan, letting: &mut Letting) {
     s.line = match (&s.running, &s.failed) {
         (Some(r), _) => {
             if r.feed.status().frames == 0 {
-                Line { text: format!("Starting: capturing at {} fps.", rate_text(looks, fps)), kind: obs::OBS_TEXT_INFO_NORMAL }
+                let text = if auto {
+                    format!("Automatic: capturing at {} fps to measure the game.", rate_text(looks, fps))
+                } else {
+                    format!("Starting: capturing at {} fps.", rate_text(looks, fps))
+                };
+                Line { text, kind: obs::OBS_TEXT_INFO_NORMAL }
             } else {
                 s.failed = None;
-                Line { text: format!("Captured at {} fps, blended down to OBS's {} fps.", rate_text(looks, fps), rate_text(1, fps)), kind: obs::OBS_TEXT_INFO_NORMAL }
+                let text = if auto {
+                    match game.filter(|p| *p > 0) {
+                        Some(pictures) => format!("Automatic: captured at {} fps, for a game at about {pictures} fps.", rate_text(looks, fps)),
+                        None => format!("Automatic: captured at {} fps.", rate_text(looks, fps)),
+                    }
+                } else {
+                    format!("Captured at {} fps, blended down to OBS's {} fps.", rate_text(looks, fps), rate_text(1, fps))
+                };
+                Line { text, kind: obs::OBS_TEXT_INFO_NORMAL }
             }
         }
         (None, Some(why)) => Line { text: format!("Not blending: {why}. Trying again."), kind: obs::OBS_TEXT_INFO_ERROR },
@@ -826,6 +932,27 @@ mod tests {
         assert!(rates(1200.0).is_empty());
         assert_eq!(rate_text(4, 59.94), "239.76");
         assert_eq!(rate_text(4, 60.0), "240");
+    }
+
+    /// Automatic takes the fewest whole multiples of OBS's frame rate that
+    /// still give a game one look a picture: a 70, 120 or 300 fps game at
+    /// 60 fps is captured 2, 2 or 5 times a frame, and one at or past what a
+    /// frame already takes keeps it; none seen yet keeps it too.
+    #[test]
+    fn automatic_looks() {
+        assert_eq!(auto_looks(60.0, 16, 70), 2);
+        assert_eq!(auto_looks(60.0, 16, 120), 2);
+        assert_eq!(auto_looks(60.0, 16, 300), 5);
+        assert_eq!(auto_looks(60.0, 16, 480), 8);
+        assert_eq!(auto_looks(60.0, 16, 960), 16);
+        assert_eq!(auto_looks(60.0, 16, 61), 2);
+        assert_eq!(auto_looks(60.0, 2, 120), 2);
+        assert_eq!(auto_looks(60.0, 2, 30), 2);
+        assert_eq!(auto_looks(60.0, 16, 0), 16);
+        assert_eq!(auto_looks(240.0, 8, 1000), 5);
+        assert_eq!(auto_looks(240.0, 8, 1920), 8);
+        assert_eq!(auto_looks(1200.0, 1, 600), 1);
+        assert_eq!(auto_looks(59.94, 16, 70), 2);
     }
 
     /// Blended as big as it takes to fill the biggest canvas with video: a
