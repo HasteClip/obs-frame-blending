@@ -23,7 +23,7 @@ Then start OBS again. To remove it, uninstall *HasteClip Frame Blending* in Wind
 
 Right-click a **Game Capture**, **Window Capture** or **Display Capture** → **Filters** → **+** → **Frame Blending**.
 
-- **Frame blending**: how fast it captures. The choices are whole multiples of OBS's frame rate, so every frame gets as many pictures: *From 240 fps (×4)* at 60 fps. When you change OBS's frame rate, it keeps capturing at about the same rate (240 fps is ×8 at 30 fps).
+- **Frame blending**: how fast it captures. *Automatic* picks a whole multiple of OBS's frame rate from the game's own frame rate, so a game that draws faster than OBS's frame rate gets about one look a picture, and one that draws slower isn't captured faster than it draws: about ×2 for a 70 fps game at 60 fps, ×5 for a 300 fps one. The fixed choices are whole multiples too, so every frame gets as many pictures: *From 240 fps (×4)* at 60 fps. When you change OBS's frame rate, it keeps capturing at about the same rate.
 - **Blend**: how a frame weighs its pictures. With *Even*, they all count the same: a frame shows just its own moment, and a moving thing's trail ends sharply where the next frame's starts. With *Soft*, the middle of the frame counts most and fades into the frames either side. One frame hands over smoothly to the next, a little blurrier.
 - The line below says what it's doing, or why it isn't blending.
 - Turn it off with the filter's eye.
