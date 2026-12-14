@@ -32,6 +32,10 @@ pub const OBS_SOURCE_VIDEO: u32 = 1 << 0;
 
 pub const GS_CS_SRGB: c_int = 0;
 
+pub const GS_BLEND_ONE: c_int = 1;
+pub const GS_BLEND_SRCALPHA: c_int = 4;
+pub const GS_BLEND_INVSRCALPHA: c_int = 5;
+
 pub const OBS_COMBO_TYPE_LIST: c_int = 2;
 pub const OBS_COMBO_TYPE_RADIO: c_int = 3;
 pub const OBS_COMBO_FORMAT_INT: c_int = 1;
@@ -40,6 +44,7 @@ pub const OBS_TEXT_INFO_NORMAL: c_int = 0;
 pub const OBS_TEXT_INFO_WARNING: c_int = 1;
 pub const OBS_TEXT_INFO_ERROR: c_int = 2;
 
+pub const OBS_EFFECT_DEFAULT: c_int = 0;
 pub const OBS_EFFECT_OPAQUE: c_int = 2;
 
 pub const LOG_ERROR: c_int = 100;
@@ -241,6 +246,10 @@ unsafe extern "C" {
     pub fn gs_get_color_space() -> c_int;
     pub fn gs_enable_framebuffer_srgb(enable: bool);
     pub fn gs_framebuffer_srgb_enabled() -> bool;
+    pub fn gs_blend_state_push();
+    pub fn gs_blend_state_pop();
+    pub fn gs_enable_blending(enable: bool);
+    pub fn gs_blend_function_separate(src_c: c_int, dest_c: c_int, src_a: c_int, dest_a: c_int);
     pub fn gs_draw_sprite_subregion(tex: *mut gs_texture_t, flip: u32, x: u32, y: u32, cx: u32, cy: u32);
     pub fn gs_matrix_push();
     pub fn gs_matrix_pop();

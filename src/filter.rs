@@ -218,7 +218,7 @@ fn host_now() -> f64 {
 
 /// What the filter's source captures, for blending; or why it can't be.
 enum Wants {
-    Blend { target: Target, cursor: bool },
+    Blend { target: Target, cursor: bool, alpha: bool, premultiplied: bool },
     /// Can't now (it says why), but may later: tried again.
     Waiting(String),
     /// Never on this source.
@@ -255,9 +255,11 @@ unsafe fn wants(parent: *mut obs_source_t, known: &Known, found: &mut Known) -> 
     match id.as_str() {
         "game_capture" => {
             let cursor = settings.bool(c"capture_cursor");
+            let alpha = settings.bool(c"allow_transparency");
+            let premultiplied = settings.bool(c"premultiplied_alpha");
             match unsafe { hooked(parent) } {
                 Some(name) => match window_for(&name, known, found) {
-                    Some(window) => Wants::Blend { target: Target::HookedGame { window }, cursor },
+                    Some(window) => Wants::Blend { target: Target::HookedGame { window }, cursor, alpha, premultiplied },
                     None => Wants::Waiting(format!("can't find {}'s window", name.exe)),
                 },
                 None => Wants::Waiting("waiting for Game Capture to capture a game".into()),
@@ -265,12 +267,12 @@ unsafe fn wants(parent: *mut obs_source_t, known: &Known, found: &mut Known) -> 
         }
         "window_capture" => match find::WindowName::from_setting(&settings.string(c"window")) {
             Some(name) => match window_for(&name, known, found) {
-                Some(window) => Wants::Blend { target: Target::Window { window }, cursor: true },
+                Some(window) => Wants::Blend { target: Target::Window { window }, cursor: true, alpha: false, premultiplied: false },
                 None => Wants::Waiting(format!("waiting for {}'s window", name.exe)),
             },
             None => Wants::Waiting("Window Capture has no window picked".into()),
         },
-        "monitor_capture" => Wants::Blend { target: Target::Display { monitor: find::display(&settings.string(c"monitor_id")) }, cursor: true },
+        "monitor_capture" => Wants::Blend { target: Target::Display { monitor: find::display(&settings.string(c"monitor_id")) }, cursor: true, alpha: false, premultiplied: false },
         _ => Wants::NotHere("Frame blending works on Game Capture, Window Capture and Display Capture.".into()),
     }
 }
@@ -308,6 +310,8 @@ struct Running {
     target: Target,
     period_ns: u64,
     cursor: bool,
+    alpha: bool,
+    premultiplied: bool,
     looks: u32,
     soft: bool,
     /// The biggest picture it has room for (a bigger one is shrunk to fit),
@@ -613,8 +617,10 @@ fn follow(s: &mut State, plan: Plan, letting: &mut Letting) {
         retire(s, letting);
     }
     match wants {
-        Wants::Blend { target, cursor } => {
-            let same = s.running.as_ref().is_some_and(|r| r.target == target && r.period_ns == period_ns && r.cursor == cursor && fits(r.size, size));
+        Wants::Blend { target, cursor, alpha, premultiplied } => {
+            let same = s.running.as_ref().is_some_and(|r| {
+                r.target == target && r.period_ns == period_ns && r.cursor == cursor && r.alpha == alpha && r.premultiplied == premultiplied && fits(r.size, size)
+            });
             if same {
                 let soft = s.soft;
                 let r = s.running.as_mut().unwrap();
@@ -632,9 +638,9 @@ fn follow(s: &mut State, plan: Plan, letting: &mut Letting) {
             } else if now >= s.retry_at {
                 retire(s, letting);
                 let shape = if s.soft { BlendShape::Soft } else { BlendShape::Even };
-                let options = Options { t0: now, period_ns, looks, shape, cursor, adapter: s.adapter, size };
+                let options = Options { t0: now, period_ns, looks, shape, cursor, alpha, premultiplied, adapter: s.adapter, size };
                 obs::log(obs::LOG_INFO, &format!("blending {target:?} at {size:?} ({:.0}% of its size): {looks} pictures a frame at {} fps", scale * 100.0, rate_text(1, fps)));
-                s.running = Some(Running { feed: Feed::start(target, options), target, period_ns, cursor, looks, soft: s.soft, size, scale });
+                s.running = Some(Running { feed: Feed::start(target, options), target, period_ns, cursor, alpha, premultiplied, looks, soft: s.soft, size, scale });
             }
         }
         Wants::Waiting(why) => {
@@ -703,16 +709,16 @@ unsafe extern "C" fn video_render(data: *mut c_void, _effect: *mut gs_effect_t) 
         // still being written), with their textures: picked under the lock
         // (OBS's graphics are held here already); drawn outside it, as OBS
         // may ask the filter's size meanwhile.
-        let (candidates, scale): (Vec<(Frame, *mut gs_texture_t)>, f64) = {
+        let (candidates, scale, alpha): (Vec<(Frame, *mut gs_texture_t)>, f64, bool) = {
             let mut s = f.lock();
             let t = host_now();
-            let (frames, scale): (Vec<Frame>, f64) = match &s.running {
+            let (frames, scale, alpha): (Vec<Frame>, f64, bool) = match &s.running {
                 Some(r) => {
                     let first = r.feed.frame_for(t);
                     let before = first.and_then(|fr| r.feed.frame_before(fr.index));
-                    ([first, before].into_iter().flatten().collect(), r.scale)
+                    ([first, before].into_iter().flatten().collect(), r.scale, r.alpha)
                 }
-                None => (Vec::new(), 1.0),
+                None => (Vec::new(), 1.0, false),
             };
             let candidates = frames
                 .into_iter()
@@ -731,12 +737,12 @@ unsafe extern "C" fn video_render(data: *mut c_void, _effect: *mut gs_effect_t) 
                     Some((frame, tex))
                 })
                 .collect();
-            (candidates, scale)
+            (candidates, scale, alpha)
         };
         let source = source_size(unsafe { obs::obs_filter_get_parent(f.me) });
         let drawn = candidates.into_iter().find_map(|(frame, tex)| {
             let size = drawn_size((frame.width, frame.height), source, scale);
-            unsafe { draw(tex, frame.width, frame.height, size) }.then_some(size)
+            unsafe { draw(tex, frame.width, frame.height, size, alpha) }.then_some(size)
         });
         match drawn {
             Some(size) => f.lock().shown = Some(size),
@@ -746,13 +752,15 @@ unsafe extern "C" fn video_render(data: *mut c_void, _effect: *mut gs_effect_t) 
 }
 
 /// Draw `width`×`height` of a shared frame from its top-left corner,
-/// stretched to `size` (its source's size, when it was blended smaller),
-/// opaque (a game's pictures can have anything in their alpha). False, at
-/// once, if its texture is being written.
+/// stretched to `size` (its source's size, when it was blended smaller).
+/// Opaque unless `alpha` (the source is a transparent Game Capture): then
+/// its straight alpha is blended over OBS's picture as OBS's own Game Capture
+/// does, keeping the transparency. False, at once, if its texture is being
+/// written.
 ///
 /// # Safety
 /// In OBS's graphics; `tex` an open shared texture.
-unsafe fn draw(tex: *mut gs_texture_t, width: u32, height: u32, size: (u32, u32)) -> bool {
+unsafe fn draw(tex: *mut gs_texture_t, width: u32, height: u32, size: (u32, u32), alpha: bool) -> bool {
     unsafe {
         if obs::gs_texture_acquire_sync(tex, 0, 0) != 0 {
             return false;
@@ -766,12 +774,20 @@ unsafe fn draw(tex: *mut gs_texture_t, width: u32, height: u32, size: (u32, u32)
             obs::gs_matrix_push();
             obs::gs_matrix_scale3f(size.0 as f32 / width as f32, size.1 as f32 / height as f32, 1.0);
         }
-        let effect = obs::obs_get_base_effect(obs::OBS_EFFECT_OPAQUE);
+        if alpha {
+            obs::gs_blend_state_push();
+            obs::gs_enable_blending(true);
+            obs::gs_blend_function_separate(obs::GS_BLEND_SRCALPHA, obs::GS_BLEND_INVSRCALPHA, obs::GS_BLEND_ONE, obs::GS_BLEND_INVSRCALPHA);
+        }
+        let effect = obs::obs_get_base_effect(if alpha { obs::OBS_EFFECT_DEFAULT } else { obs::OBS_EFFECT_OPAQUE });
         let image = obs::gs_effect_get_param_by_name(effect, c"image".as_ptr());
         obs::gs_effect_set_texture(image, tex);
         let technique = if linear { c"DrawSrgbDecompress".as_ptr() } else { c"Draw".as_ptr() };
         while obs::gs_effect_loop(effect, technique) {
             obs::gs_draw_sprite_subregion(tex, 0, 0, 0, width, height);
+        }
+        if alpha {
+            obs::gs_blend_state_pop();
         }
         if stretched {
             obs::gs_matrix_pop();

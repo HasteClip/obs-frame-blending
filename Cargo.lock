@@ -417,7 +417,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 [[package]]
 name = "capture"
 version = "0.1.0"
-source = "git+https://github.com/HasteClip/hasteclip?branch=feat%2Fobs-plugin#c8cea7ee9cc2d4d7586e34a3a63efe7c4f806228"
+source = "git+https://github.com/prank855/hasteclip?branch=fix%2Ftransparent-feed#c8f27a7d1529574d2190903b86f8b95d119321d4"
 dependencies = [
  "anyhow",
  "ash",

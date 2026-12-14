@@ -32,7 +32,7 @@ Put it **first** in the source's filter list: it draws its own capture, so filte
 
 ### Which sources, and how fast
 
-- **Game Capture** works best. It takes the game's own pictures from the hook OBS puts in the game, as fast as the game draws them, up to 2000 fps. The game's frames are copied a little more often than OBS alone would copy them, which costs the game a little.
+- **Game Capture** works best. It takes the game's own pictures from the hook OBS puts in the game, as fast as the game draws them, up to 2000 fps. The game's frames are copied a little more often than OBS alone would copy them, which costs the game a little. A Game Capture with **Allow Transparency** stays transparent, including when *Premultiplied Alpha* is set: the blended frames keep their alpha.
 - **Window Capture** and **Display Capture** get what Windows' capture delivers: the pictures the screen shows, up to its refresh rate. On a 240 Hz display that means up to 4 pictures a frame at 60 fps.
 - Other sources (media, browser, camera, capture cards) can't be blended: OBS hands a filter one picture per frame, and nothing faster.
 
