@@ -19,7 +19,7 @@ anyhow = "1.0.104"
 # its feat/obs-plugin branch till that's merged. To build against a
 # HasteClip checkout of your own instead, see the README.
 [target.'cfg(target_os = "windows")'.dependencies]
-capture = { git = "https://github.com/HasteClip/hasteclip", branch = "feat/obs-plugin" }
+capture = { git = "https://github.com/prank855/hasteclip", branch = "fix/transparent-feed" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D11",
